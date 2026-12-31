@@ -7,8 +7,8 @@ from typing import Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
 
-from _native import NativeBatchStream, find_native_library
-from config import DataloaderConfig
+from ._native import NativeBatchStream, find_native_library
+from .config import DataloaderConfig
 from model.config import NN3UConfig
 from model.modules.features.base import LINE_MASKS_BY_N, PositionState
 from model.modules.features.feature_set import UTTTFeatureSet
