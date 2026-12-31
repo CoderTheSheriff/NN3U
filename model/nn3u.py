@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple, Union
 
 import torch
 import torch.nn as nn
 
-from model.config import NN3UConfig, TOTAL_GRID_CELLS
+from model.config import NN3UConfig
 from model.modules.feature_transformer.quant_aware_ft import QuantAwareActivation, fake_quant_weight
 from model.modules.feature_transformer.sparse_accumulator import DualPerspectiveFeatureTransformer
 from model.modules.feature_transformer.sparse_kernel import fused_dual_sparse_linear, fused_sparse_linear
@@ -33,24 +33,44 @@ class NN3UNet(nn.Module):
         k_vals = [float(g.k_scale) for g in self.cfg.grids]
         self.register_buffer("k_scales", torch.tensor(k_vals, dtype=torch.float32), persistent=False)
 
+    def _apply(self, fn):
+        super()._apply(fn)
+        # keep frozen snapshots on the same device/dtype as head weights
+        if self._frozen_snapshots:
+            for h, snaps in list(self._frozen_snapshots.items()):
+                self._frozen_snapshots[h] = tuple((fn(w), fn(b)) for w, b in snaps)
+        return self
+
     def set_qat(self, enabled: bool) -> None:
         self.qat_enabled = enabled
         self.ft_act.qat_enabled = enabled
         self.head.set_qat(enabled)
 
     @torch.no_grad()
-    def freeze_heads(self, head_ids: Iterable[int]) -> None:
-        self.frozen_heads = {int(h) for h in head_ids if 0 <= int(h) < self.cfg.arch.num_heads}
+    def freeze_heads(self, head_specs: Iterable[Union[int, str]], by_head_index: bool = False) -> None:
+        if by_head_index:
+            resolved = {int(h) for h in head_specs if 0 <= int(h) < self.cfg.arch.num_heads}
+        else:
+            resolved = set(self.cfg.resolve_head_indices(head_specs))
+        self.frozen_heads = resolved
+        self.head.set_frozen_heads(self.frozen_heads)
+        self.refresh_frozen_snapshots_()
+
+    @torch.no_grad()
+    def refresh_frozen_snapshots_(self) -> None:
         self._frozen_snapshots.clear()
+        layers = self.head.head_layers()
         for h in self.frozen_heads:
             self._frozen_snapshots[h] = tuple(
                 (layer.weight[h].detach().clone(), layer.bias[h].detach().clone())
-                for layer in (self.head.l1, self.head.l2, self.head.l3, self.head.out)
+                for layer in layers
             )
 
+    @torch.no_grad()
     def unfreeze_all_heads(self) -> None:
         self.frozen_heads.clear()
         self._frozen_snapshots.clear()
+        self.head.set_frozen_heads(())
 
     @torch.no_grad()
     def apply_head_freeze_mask_(self) -> None:
@@ -61,7 +81,7 @@ class NN3UNet(nn.Module):
     def restore_frozen_heads_(self) -> None:
         if not self._frozen_snapshots:
             return
-        layers = (self.head.l1, self.head.l2, self.head.l3, self.head.out)
+        layers = self.head.head_layers()
         for h, snaps in self._frozen_snapshots.items():
             for layer, (w_snap, b_snap) in zip(layers, snaps):
                 layer.weight[h].copy_(w_snap)
@@ -180,7 +200,8 @@ class NN3UNet(nn.Module):
             uniform_head=uniform_head,
         )
         k = self.k_scales.to(cb.device).index_select(0, grid_ids)
-        return torch.sigmoid(cb * (4.0 / k))
+        inv_scale = (4.0 / float(self.cfg.loss.eval_temperature)) / k
+        return torch.sigmoid(cb * inv_scale)
 
     @torch.no_grad()
     def export_coalesced_ft_weights(self) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -192,11 +213,12 @@ class NN3UNet(nn.Module):
             v_off = self.cfg.features.virtual_offset
             v_w = self.ft.weight[v_off : v_off + self.cfg.features.virtual_factorizer_dim].detach()
             cell_base = self.cfg.features.cell_offset
+            total_cells = self.cfg.features.total_cells
             for spec in self.cfg.grids:
                 n = spec.n
                 n2 = spec.num_miniboards
                 own_grid_base = cell_base + spec.cell_offset
-                opp_grid_base = own_grid_base + TOTAL_GRID_CELLS
+                opp_grid_base = own_grid_base + total_cells
                 for mb in range(n2):
                     m_role = cell_role(mb, n)
                     mb_base = mb * n2
@@ -230,5 +252,5 @@ class NN3UNet(nn.Module):
     def active_head_counts(self, grid_ids: torch.Tensor) -> Dict[str, int]:
         counts: Dict[str, int] = {}
         for g in self.cfg.grids:
-            counts[g.name] = int((grid_ids == g.grid_id).sum().item())
+            counts[g.name] = int((grid_ids == g.head_idx).sum().item())
         return counts

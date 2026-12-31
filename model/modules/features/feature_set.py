@@ -8,6 +8,7 @@ from model.modules.features.base import FeatureSlice, PositionState, SparseDelta
 from model.modules.features.cell_perspective import CellPerspectiveSlice
 from model.modules.features.line_threats import LineThreatsSlice
 from model.modules.features.macro_board import MacroBoardSlice
+from model.modules.features.tactical_context import TacticalContextSlice
 
 
 @dataclass(frozen=True)
@@ -21,11 +22,14 @@ class UTTTFeatureSet:
     def __init__(self, cfg: NN3UConfig) -> None:
         self.cfg = cfg
         self.feature_cfg = cfg.features
-        self.slices: Tuple[FeatureSlice, ...] = (
+        slices: List[FeatureSlice] = [
             CellPerspectiveSlice(cfg.features),
             MacroBoardSlice(cfg.features),
             LineThreatsSlice(cfg.features),
-        )
+        ]
+        if cfg.features.use_tactical_context:
+            slices.append(TacticalContextSlice(cfg.features))
+        self.slices: Tuple[FeatureSlice, ...] = tuple(slices)
 
     @property
     def primary_dim(self) -> int:
@@ -51,6 +55,7 @@ class UTTTFeatureSet:
         return out
 
     def extract_dual(self, state: PositionState, include_virtual: bool = True) -> DualPerspectiveFeatures:
+        spec = self.cfg.grid_spec(state.grid_id)
         stm = state.side_to_move
         nstm = 1 - stm
         stm_idx = tuple(self.extract_perspective(state, stm, include_virtual=include_virtual))
@@ -58,7 +63,7 @@ class UTTTFeatureSet:
         return DualPerspectiveFeatures(
             stm_indices=stm_idx,
             nstm_indices=nstm_idx,
-            grid_id=state.grid_id,
+            grid_id=spec.head_idx,
         )
 
     def compute_ply_deltas(

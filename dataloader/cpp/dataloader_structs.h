@@ -411,8 +411,10 @@ struct BenchmarkConfig {
     uint64_t seed = 20261210ULL;
     bool cyclic = true;
     bool include_virtual = true;
+    int32_t active_grid_mask = 0x7;
+    bool use_tactical_context = true;
     bool synthetic = false;
-    int32_t synthetic_grid = 0; // 0 = 3x3, 1 = 4x4, 2 = 5x5, -1 = mixed
+    int32_t synthetic_grid = 0;
     int32_t synthetic_games = 512;
     bool verify = false;
     bool json_output = false;
@@ -427,6 +429,8 @@ struct BenchmarkConfig {
         c.seed = seed;
         c.cyclic = cyclic ? 1 : 0;
         c.include_virtual = include_virtual ? 1 : 0;
+        c.active_grid_mask = active_grid_mask;
+        c.use_tactical_context = use_tactical_context ? 1 : 0;
         return c;
     }
 };
@@ -474,7 +478,7 @@ struct alignas(CACHE_LINE_SIZE) BenchmarkResult {
     }
 };
 
-inline uint64_t verify_batch_view(const BatchView& view) noexcept {
+inline uint64_t verify_batch_view(const BatchView& view, const FeatureLayout& fl = FeatureLayout::make(0x7, true)) noexcept {
     uint64_t errors = 0;
     if (view.batch_size <= 0) return 1;
     if (view.stm_offsets.size() != static_cast<size_t>(view.batch_size) ||
@@ -488,7 +492,7 @@ inline uint64_t verify_batch_view(const BatchView& view) noexcept {
     for (int32_t i = 0; i < view.batch_size; ++i) {
         const size_t idx = static_cast<size_t>(i);
         const int32_t g = view.grid_ids[idx];
-        if (NN3U_UNLIKELY(g < 0 || g >= NUM_GRIDS)) ++errors;
+        if (NN3U_UNLIKELY(g < 0 || g >= fl.num_grids)) ++errors;
 
         const float w = view.wdl[idx];
         if (NN3U_UNLIKELY(!(w >= 0.0f && w <= 1.0f))) ++errors;
@@ -502,7 +506,7 @@ inline uint64_t verify_batch_view(const BatchView& view) noexcept {
             int32_t prev = -1;
             for (int32_t k = sb; k < se; ++k) {
                 const int32_t feat = view.stm_indices[static_cast<size_t>(k)];
-                if (NN3U_UNLIKELY(feat < 0 || feat >= TOTAL_FEATURE_DIM || feat <= prev)) ++errors;
+                if (NN3U_UNLIKELY(feat < 0 || feat >= fl.total_dim || feat <= prev)) ++errors;
                 prev = feat;
             }
         }
@@ -515,7 +519,7 @@ inline uint64_t verify_batch_view(const BatchView& view) noexcept {
             int32_t prev = -1;
             for (int32_t k = nb; k < ne; ++k) {
                 const int32_t feat = view.nstm_indices[static_cast<size_t>(k)];
-                if (NN3U_UNLIKELY(feat < 0 || feat >= TOTAL_FEATURE_DIM || feat <= prev)) ++errors;
+                if (NN3U_UNLIKELY(feat < 0 || feat >= fl.total_dim || feat <= prev)) ++errors;
                 prev = feat;
             }
         }
@@ -568,4 +572,4 @@ inline uint64_t touch_batch_checksum(const BatchView& view) noexcept {
     return h;
 }
 
-} // namespace nn3u::dl
+}

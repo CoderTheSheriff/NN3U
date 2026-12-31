@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import random
 import struct
 from pathlib import Path
@@ -98,7 +99,11 @@ def _parse_utttn_py(line: str) -> Optional[Tuple[PositionState, float, float]]:
     return state, score_cb, wdl
 
 
-def _iter_python_samples(file_paths: List[str], cyclic: bool) -> Iterator[Tuple[PositionState, float, float]]:
+def _iter_python_samples(
+    file_paths: List[str],
+    cyclic: bool,
+    active_grid_mask: int = 0x7,
+) -> Iterator[Tuple[PositionState, float, float]]:
     while True:
         yielded_any = False
         for fp in file_paths:
@@ -118,9 +123,12 @@ def _iter_python_samples(file_paths: List[str], cyclic: bool) -> Iterator[Tuple[
                             break
                         gid = grid_n - 3
                         n2 = grid_n * grid_n
+                        board_bytes = n2 * 4
+                        if not ((active_grid_mask >> gid) & 1):
+                            f.seek(num_plies * (QOXD_PLY_STRUCT.size + 2 * board_bytes), 1)
+                            continue
                         wdl_x = 1.0 if wdl_code == 2 else (0.0 if wdl_code == 0 else 0.5)
                         board_fmt = f"<{n2}I"
-                        board_bytes = n2 * 4
                         for _ in range(num_plies):
                             pbytes = f.read(QOXD_PLY_STRUCT.size)
                             if len(pbytes) < QOXD_PLY_STRUCT.size:
@@ -149,7 +157,7 @@ def _iter_python_samples(file_paths: List[str], cyclic: bool) -> Iterator[Tuple[
                 else:
                     for raw_line in f:
                         parsed = _parse_utttn_py(raw_line.decode("utf-8", errors="ignore"))
-                        if parsed is not None:
+                        if parsed is not None and ((active_grid_mask >> parsed[0].grid_id) & 1):
                             yielded_any = True
                             yield parsed
         if not cyclic or not yielded_any:
@@ -204,17 +212,14 @@ class PreloadedCSRDataset:
 
         use_native = prefer_native and (find_native_library() is not None)
         if use_native:
-            scan_cfg = DataloaderConfig(
-                data_paths=dl_cfg.data_paths,
+            scan_cfg = replace(
+                dl_cfg,
                 batch_size=max(4096, dl_cfg.batch_size),
-                num_workers=dl_cfg.num_workers,
-                queue_depth=dl_cfg.queue_depth,
                 shuffle_buffer=1,
-                seed=dl_cfg.seed,
                 cyclic=False,
-                include_virtual=dl_cfg.include_virtual,
                 pin_memory=False,
                 device="cpu",
+                preload=False,
             )
             stream = NativeBatchStream(file_paths, scan_cfg)
             try:
@@ -244,7 +249,11 @@ class PreloadedCSRDataset:
             g_list: List[int] = []
             sc_list: List[float] = []
             w_list: List[float] = []
-            for state, sc, w in _iter_python_samples(file_paths, cyclic=False):
+            for state, sc, w in _iter_python_samples(
+                file_paths,
+                cyclic=False,
+                active_grid_mask=dl_cfg.active_grid_mask,
+            ):
                 dual = fset.extract_dual(state, include_virtual=dl_cfg.include_virtual)
                 s_flat.extend(dual.stm_indices)
                 n_flat.extend(dual.nstm_indices)
@@ -320,17 +329,25 @@ class NN3UDataLoader:
         model_cfg: Optional[NN3UConfig] = None,
         prefer_native: bool = True,
     ) -> None:
-        self.dl_cfg = dl_cfg
-        self.model_cfg = model_cfg if model_cfg is not None else NN3UConfig()
-        self.file_paths = dl_cfg.resolve_files()
+        self.model_cfg = model_cfg if model_cfg is not None else NN3UConfig.for_grids(
+            grid_mask=dl_cfg.active_grid_mask,
+            use_factorizer=dl_cfg.include_virtual,
+            use_tactical_context=dl_cfg.use_tactical_context,
+        )
+        self.dl_cfg = replace(
+            dl_cfg,
+            active_grid_mask=self.model_cfg.grid_mask,
+            use_tactical_context=self.model_cfg.features.use_tactical_context,
+        )
+        self.file_paths = self.dl_cfg.resolve_files()
         if not self.file_paths:
             raise FileNotFoundError("no dataset files matched DataloaderConfig.data_paths")
         self.use_native = prefer_native and (find_native_library() is not None)
         self._preloaded: Optional[PreloadedCSRDataset] = None
-        if dl_cfg.preload:
+        if self.dl_cfg.preload:
             self._preloaded = PreloadedCSRDataset(
                 self.file_paths,
-                dl_cfg,
+                self.dl_cfg,
                 self.model_cfg,
                 prefer_native=prefer_native,
             )
@@ -345,21 +362,7 @@ class NN3UDataLoader:
     def _iter_numpy_native(self) -> Iterator[Dict[str, np.ndarray]]:
         eff_cfg = self.dl_cfg
         if self.dl_cfg.chunk_size > 0 and self.dl_cfg.chunk_size < self.dl_cfg.shuffle_buffer:
-            eff_cfg = DataloaderConfig(
-                data_paths=self.dl_cfg.data_paths,
-                batch_size=self.dl_cfg.batch_size,
-                num_workers=self.dl_cfg.num_workers,
-                queue_depth=self.dl_cfg.queue_depth,
-                shuffle_buffer=self.dl_cfg.chunk_size,
-                seed=self.dl_cfg.seed,
-                cyclic=self.dl_cfg.cyclic,
-                include_virtual=self.dl_cfg.include_virtual,
-                pin_memory=self.dl_cfg.pin_memory,
-                device=self.dl_cfg.device,
-                preload=False,
-                chunk_size=self.dl_cfg.chunk_size,
-                drop_last=self.dl_cfg.drop_last,
-            )
+            eff_cfg = replace(self.dl_cfg, shuffle_buffer=self.dl_cfg.chunk_size, preload=False)
         stream = NativeBatchStream(self.file_paths, eff_cfg)
         try:
             while True:
@@ -375,7 +378,11 @@ class NN3UDataLoader:
     def _iter_numpy_python(self) -> Iterator[Dict[str, np.ndarray]]:
         assert self._fset is not None
         rng = random.Random(self.dl_cfg.seed)
-        gen = _iter_python_samples(self.file_paths, self.dl_cfg.cyclic)
+        gen = _iter_python_samples(
+            self.file_paths,
+            self.dl_cfg.cyclic,
+            active_grid_mask=self.dl_cfg.active_grid_mask,
+        )
         buf_cap = self.dl_cfg.chunk_size if self.dl_cfg.chunk_size > 0 else self.dl_cfg.shuffle_buffer
         buf_cap = max(1, buf_cap)
         reservoir: List[Tuple[PositionState, float, float]] = []

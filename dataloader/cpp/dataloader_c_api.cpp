@@ -33,6 +33,10 @@ NN3ULoaderHandle* nn3u_loader_create(const char* const* file_paths,
     opts.seed = config->seed != 0 ? config->seed : 20261210ULL;
     opts.cyclic = config->cyclic != 0;
     opts.include_virtual = config->include_virtual != 0;
+    opts.active_grid_mask = (config->active_grid_mask > 0 && (config->active_grid_mask & ~0x7) == 0)
+                                ? config->active_grid_mask
+                                : 0x7;
+    opts.use_tactical_context = config->use_tactical_context != 0;
 
     auto* handle = new NN3ULoaderHandle();
     handle->loader = std::make_unique<nn3u::dl::ParallelBatchLoader>(opts);

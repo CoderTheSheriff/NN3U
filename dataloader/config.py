@@ -16,6 +16,8 @@ class DataloaderConfig:
     seed: int = 20261210
     cyclic: bool = True
     include_virtual: bool = True
+    active_grid_mask: int = 0x7
+    use_tactical_context: bool = True
     pin_memory: bool = True
     device: str = "cuda"
     preload: bool = False

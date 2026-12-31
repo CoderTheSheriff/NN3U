@@ -121,5 +121,8 @@ def load_nn3u(path: Union[str, Path]) -> Tuple[NN3UHeader, QuantizedNN3U]:
         screlu=bool(hdr.flags & FLAG_SCRELU),
         use_pairwise_ft=use_pairwise,
         residual_l2_l3=bool(hdr.flags & FLAG_RESIDUAL_L2_L3),
+        grid_mask=hdr.grid_mask,
+        k_scales=hdr.k_scales,
+        eval_temperature=hdr.eval_temperature,
     )
     return hdr, qnet

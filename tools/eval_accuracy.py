@@ -10,7 +10,7 @@ import numpy as np
 
 from dataloader.config import DataloaderConfig
 from dataloader.dataset import NN3UDataLoader
-from model.config import DEFAULT_GRID_SPECS
+from model.format import FLAG_TACTICAL_CONTEXT
 from model.quantize import quantized_eval_cb
 from model.serialize import load_nn3u
 
@@ -35,6 +35,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     hdr, qnet = load_nn3u(Path(args.net))
+    model_cfg = hdr.to_model_config()
     cfg = DataloaderConfig(
         data_paths=tuple(args.data),
         batch_size=1024,
@@ -42,13 +43,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         shuffle_buffer=1,
         cyclic=False,
         include_virtual=False,
+        active_grid_mask=hdr.grid_mask,
+        use_tactical_context=bool(hdr.flags & FLAG_TACTICAL_CONTEXT),
         device="cpu",
     )
-    dl = NN3UDataLoader(cfg, prefer_native=not args.no_native)
+    dl = NN3UDataLoader(cfg, model_cfg=model_cfg, prefer_native=not args.no_native)
 
-    cb_err: Dict[int, List[float]] = {0: [], 1: [], 2: []}
-    wdl_err: Dict[int, List[float]] = {0: [], 1: [], 2: []}
-    k_by_gid = {g.grid_id: g.k_scale for g in DEFAULT_GRID_SPECS}
+    cb_err: Dict[int, List[float]] = {g.head_idx: [] for g in model_cfg.grids}
+    wdl_err: Dict[int, List[float]] = {g.head_idx: [] for g in model_cfg.grids}
+    k_by_head = {g.head_idx: g.k_scale for g in model_cfg.grids}
+    temp = hdr.eval_temperature
 
     seen = 0
     for batch in dl.iter_numpy():
@@ -68,19 +72,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             s_b = int(s_off[i + 1]) if (i + 1 < b) else len(s_idx)
             n_a = int(n_off[i])
             n_b = int(n_off[i + 1]) if (i + 1 < b) else len(n_idx)
-            gid = int(gids[i])
-            pred_cb = quantized_eval_cb(qnet, s_idx[s_a:s_b], n_idx[n_a:n_b], gid)
-            cb_err[gid].append(abs(pred_cb - float(scores[i])))
-            pred_p = _sigmoid(pred_cb * 4.0 / k_by_gid[gid])
-            wdl_err[gid].append(abs(pred_p - float(wdls[i])))
+            hid = int(gids[i])
+            pred_cb = quantized_eval_cb(qnet, s_idx[s_a:s_b], n_idx[n_a:n_b], hid)
+            cb_err[hid].append(abs(pred_cb - float(scores[i])))
+            pred_p = _sigmoid(pred_cb * (4.0 / temp) / k_by_head[hid])
+            wdl_err[hid].append(abs(pred_p - float(wdls[i])))
             seen += 1
         if seen >= args.max_positions:
             break
 
     print(f"Evaluated {seen:,} positions on {args.net} (arch={hdr.arch_hash.decode('ascii', errors='ignore').rstrip(chr(0))})")
-    for g in DEFAULT_GRID_SPECS:
-        ce = cb_err[g.grid_id]
-        we = wdl_err[g.grid_id]
+    for g in model_cfg.grids:
+        ce = cb_err[g.head_idx]
+        we = wdl_err[g.head_idx]
         if not ce:
             continue
         print(

@@ -22,6 +22,8 @@ typedef struct NN3ULoaderConfig {
     uint64_t seed;
     int32_t cyclic;
     int32_t include_virtual;
+    int32_t active_grid_mask;
+    int32_t use_tactical_context;
 } NN3ULoaderConfig;
 
 typedef struct NN3UBatch {

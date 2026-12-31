@@ -2,12 +2,7 @@ from __future__ import annotations
 
 from typing import List
 
-from model.config import (
-    FeatureConfig,
-    GridSpec,
-    NUM_GRIDS,
-    TOTAL_GRID_MINIBOARDS,
-)
+from model.config import FeatureConfig, GridSpec
 from model.modules.features.base import FeatureSlice, LINE_MASKS_BY_N, PositionState
 
 
@@ -18,16 +13,18 @@ class LineThreatsSlice(FeatureSlice):
             offset=cfg.threat_offset,
             dim=cfg.line_threats_dim,
         )
+        mbs = cfg.total_miniboards
+        ng = cfg.num_grids
         self.local_own_t1_base = self.offset
-        self.local_own_fork_base = self.local_own_t1_base + TOTAL_GRID_MINIBOARDS
-        self.local_opp_t1_base = self.local_own_fork_base + TOTAL_GRID_MINIBOARDS
-        self.local_opp_fork_base = self.local_opp_t1_base + TOTAL_GRID_MINIBOARDS
-        self.local_own_dom_base = self.local_opp_fork_base + TOTAL_GRID_MINIBOARDS
-        self.local_opp_dom_base = self.local_own_dom_base + TOTAL_GRID_MINIBOARDS
-        self.macro_threat_base = self.local_opp_dom_base + TOTAL_GRID_MINIBOARDS
-        self.macro_live_base = self.macro_threat_base + 4 * NUM_GRIDS
-        self.macro_imminent_base = self.macro_live_base + 16 * NUM_GRIDS
-        self.uncontested_base = self.macro_imminent_base + 2 * NUM_GRIDS
+        self.local_own_fork_base = self.local_own_t1_base + mbs
+        self.local_opp_t1_base = self.local_own_fork_base + mbs
+        self.local_opp_fork_base = self.local_opp_t1_base + mbs
+        self.local_own_dom_base = self.local_opp_fork_base + mbs
+        self.local_opp_dom_base = self.local_own_dom_base + mbs
+        self.macro_threat_base = self.local_opp_dom_base + mbs
+        self.macro_live_base = self.macro_threat_base + 4 * ng
+        self.macro_imminent_base = self.macro_live_base + 16 * ng
+        self.uncontested_base = self.macro_imminent_base + 2 * ng
 
     def extract(self, state: PositionState, spec: GridSpec, perspective: int) -> List[int]:
         own_boards, opp_boards, own_macro, opp_macro = state.perspective_boards(perspective)
@@ -35,7 +32,7 @@ class LineThreatsSlice(FeatureSlice):
         n = spec.n
         n2 = spec.num_miniboards
         mb_off = spec.miniboard_offset
-        gid = spec.grid_id
+        h = spec.head_idx
         lines = LINE_MASKS_BY_N[n]
         need = n - 1
         indices: List[int] = []
@@ -111,27 +108,27 @@ class LineThreatsSlice(FeatureSlice):
                         opp_imminent = True
 
         if macro_own_t >= 1:
-            indices.append(self.macro_threat_base + gid * 4 + 0)
+            indices.append(self.macro_threat_base + h * 4 + 0)
             if macro_own_t >= 2:
-                indices.append(self.macro_threat_base + gid * 4 + 1)
+                indices.append(self.macro_threat_base + h * 4 + 1)
         if macro_opp_t >= 1:
-            indices.append(self.macro_threat_base + gid * 4 + 2)
+            indices.append(self.macro_threat_base + h * 4 + 2)
             if macro_opp_t >= 2:
-                indices.append(self.macro_threat_base + gid * 4 + 3)
+                indices.append(self.macro_threat_base + h * 4 + 3)
 
-        indices.append(self.macro_live_base + gid * 16 + min(macro_own_live, 7))
-        indices.append(self.macro_live_base + gid * 16 + 8 + min(macro_opp_live, 7))
+        indices.append(self.macro_live_base + h * 16 + min(macro_own_live, 7))
+        indices.append(self.macro_live_base + h * 16 + 8 + min(macro_opp_live, 7))
 
         if own_imminent:
-            indices.append(self.macro_imminent_base + gid * 2 + 0)
+            indices.append(self.macro_imminent_base + h * 2 + 0)
         if opp_imminent:
-            indices.append(self.macro_imminent_base + gid * 2 + 1)
+            indices.append(self.macro_imminent_base + h * 2 + 1)
 
         own_won = own_macro.bit_count()
         opp_won = opp_macro.bit_count()
         if own_won >= 2 and opp_won == 0:
-            indices.append(self.uncontested_base + gid * 2 + 0)
+            indices.append(self.uncontested_base + h * 2 + 0)
         elif opp_won >= 2 and own_won == 0:
-            indices.append(self.uncontested_base + gid * 2 + 1)
+            indices.append(self.uncontested_base + h * 2 + 1)
 
         return indices

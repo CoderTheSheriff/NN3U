@@ -2,12 +2,7 @@ from __future__ import annotations
 
 from typing import List
 
-from model.config import (
-    FeatureConfig,
-    GridSpec,
-    NUM_GRIDS,
-    TOTAL_GRID_MINIBOARDS,
-)
+from model.config import FeatureConfig, GridSpec
 from model.modules.features.base import FeatureSlice, PositionState
 
 
@@ -18,21 +13,23 @@ class MacroBoardSlice(FeatureSlice):
             offset=cfg.macro_offset,
             dim=cfg.macro_board_dim,
         )
+        mbs = cfg.total_miniboards
+        ng = cfg.num_grids
         self.own_won_base = self.offset
-        self.opp_won_base = self.own_won_base + TOTAL_GRID_MINIBOARDS
-        self.draw_base = self.opp_won_base + TOTAL_GRID_MINIBOARDS
-        self.target_base = self.draw_base + TOTAL_GRID_MINIBOARDS
-        self.free_move_base = self.target_base + TOTAL_GRID_MINIBOARDS
-        self.grid_id_base = self.free_move_base + NUM_GRIDS
-        self.own_count_base = self.grid_id_base + NUM_GRIDS
-        self.opp_count_base = self.own_count_base + 9 * NUM_GRIDS
+        self.opp_won_base = self.own_won_base + mbs
+        self.draw_base = self.opp_won_base + mbs
+        self.target_base = self.draw_base + mbs
+        self.free_move_base = self.target_base + mbs
+        self.grid_id_base = self.free_move_base + ng
+        self.own_count_base = self.grid_id_base + ng
+        self.opp_count_base = self.own_count_base + 9 * ng
 
     def extract(self, state: PositionState, spec: GridSpec, perspective: int) -> List[int]:
         _, _, own_macro, opp_macro = state.perspective_boards(perspective)
         draw_macro = state.macro_draw
         mb_off = spec.miniboard_offset
         n2 = spec.num_miniboards
-        gid = spec.grid_id
+        h = spec.head_idx
         indices: List[int] = []
 
         mask = own_macro
@@ -56,13 +53,13 @@ class MacroBoardSlice(FeatureSlice):
         if 0 <= state.target_miniboard < n2:
             indices.append(self.target_base + mb_off + state.target_miniboard)
         else:
-            indices.append(self.free_move_base + gid)
+            indices.append(self.free_move_base + h)
 
-        indices.append(self.grid_id_base + gid)
+        indices.append(self.grid_id_base + h)
 
         own_cnt = min(own_macro.bit_count(), 8)
         opp_cnt = min(opp_macro.bit_count(), 8)
-        indices.append(self.own_count_base + gid * 9 + own_cnt)
-        indices.append(self.opp_count_base + gid * 9 + opp_cnt)
+        indices.append(self.own_count_base + h * 9 + own_cnt)
+        indices.append(self.opp_count_base + h * 9 + opp_cnt)
 
         return indices

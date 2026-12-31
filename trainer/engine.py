@@ -34,10 +34,11 @@ class NN3UTrainer:
         jsonl_log: bool = True,
         callbacks: Optional[Sequence[Callback]] = None,
     ) -> None:
-        self.cfg = model.cfg
+        self.cfg = getattr(model, "_orig_mod", model).cfg
         self.use_cuda = device.startswith("cuda") and torch.cuda.is_available()
         self.device = torch.device(device if (self.use_cuda or device != "cuda") else "cpu")
         self.model = model.to(self.device)
+        self._base_model().refresh_frozen_snapshots_()
         self.train_loader = train_loader
         self.val_loader = val_loader
         self.grad_accum = max(1, int(grad_accum))
@@ -75,6 +76,25 @@ class NN3UTrainer:
         self.callbacks = CallbackList(callbacks)
         self.should_stop: bool = False
 
+    def _base_model(self) -> NN3UNet:
+        return getattr(self.model, "_orig_mod", self.model)
+
+    @torch.no_grad()
+    def _zero_frozen_optimizer_state(self) -> None:
+        base = self._base_model()
+        if not base.frozen_heads:
+            return
+        frozen = list(base.frozen_heads)
+        for layer in base.head.head_layers():
+            for p in (layer.weight, layer.bias):
+                st = self.optimizer.state.get(p)
+                if not st:
+                    continue
+                for key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq", "slow_buffer"):
+                    buf = st.get(key)
+                    if isinstance(buf, torch.Tensor) and buf.ndim >= 1 and buf.shape[0] == base.cfg.arch.num_heads:
+                        buf[frozen] = 0.0
+
     def resume(self, ckpt_path: Path) -> None:
         info = CheckpointWriter.load_checkpoint(
             ckpt_path,
@@ -88,15 +108,22 @@ class NN3UTrainer:
         self.best_val_loss = info["best_val_loss"]
         if info["ema_state"] is not None:
             self.ema_state = {k: v.to(self.device) for k, v in info["ema_state"].items()}
+        # re-snapshot after loading checkpoint so frozen heads keep resumed weights, not random init
+        self._base_model().refresh_frozen_snapshots_()
+        self._zero_frozen_optimizer_state()
 
     @torch.no_grad()
     def _update_ema(self) -> None:
         if self.ema_state is None:
             return
         d = self.ema_decay
+        base = self._base_model()
+        frozen = list(base.frozen_heads) if base.frozen_heads else None
         for k, v in self.model.state_dict().items():
             if k in self.ema_state and v.is_floating_point():
                 self.ema_state[k].mul_(d).add_(v.detach(), alpha=1.0 - d)
+                if frozen and ".head." in f".{k}" and self.ema_state[k].ndim >= 1 and self.ema_state[k].shape[0] == base.cfg.arch.num_heads:
+                    self.ema_state[k][frozen] = v.detach()[frozen]
             else:
                 self.ema_state[k] = v.detach().clone()
 
@@ -152,6 +179,10 @@ class NN3UTrainer:
 
     def fit(self, export_final_nn3u: bool = True) -> Optional[Path]:
         self.model.train()
+        base = self._base_model()
+        base.refresh_frozen_snapshots_()
+        self._zero_frozen_optimizer_state()
+
         total_steps = self.cfg.train.epochs * self.cfg.train.steps_per_epoch
         train_iter = iter(self.train_loader)
         grad_clip = float(self.cfg.optimizer.grad_clip_norm)
@@ -191,7 +222,13 @@ class NN3UTrainer:
                             batch["nstm_offsets"],
                             batch["grid_ids"],
                         )
-                        loss, metrics = self.criterion(pred, batch["score_cb"], batch["wdl"], batch["grid_ids"])
+                        loss, metrics = self.criterion(
+                            pred,
+                            batch["score_cb"],
+                            batch["wdl"],
+                            batch["grid_ids"],
+                            frozen_heads=base.frozen_heads,
+                        )
                         scaled_loss = loss / float(self.grad_accum)
 
                     self.scaler.scale(scaled_loss).backward()
@@ -201,14 +238,14 @@ class NN3UTrainer:
                     step_metrics = metrics
 
                 self.scaler.unscale_(self.optimizer)
-                self.model.apply_head_freeze_mask_()
+                base.apply_head_freeze_mask_()
                 if grad_clip > 0.0:
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), grad_clip)
 
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
-                self.model.restore_frozen_heads_()
-                self.model.clip_weights_()
+                base.restore_frozen_heads_()
+                base.clip_weights_()
                 lr = self.scheduler.step()
                 self._update_ema()
                 self.global_step += 1

@@ -33,6 +33,7 @@ class MultiHeadGridLinear(nn.Module):
 
         self.weight = nn.Parameter(torch.empty(num_heads, out_features, in_features))
         self.bias = nn.Parameter(torch.zeros(num_heads, out_features))
+        self.register_buffer("frozen_mask", torch.zeros(num_heads, dtype=torch.bool), persistent=False)
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -41,25 +42,46 @@ class MultiHeadGridLinear(nn.Module):
         nn.init.zeros_(self.bias)
 
     @torch.no_grad()
+    def set_frozen_heads(self, frozen_heads: Iterable[int]) -> None:
+        self.frozen_mask.zero_()
+        for h in frozen_heads:
+            if 0 <= h < self.num_heads:
+                self.frozen_mask[h] = True
+
+    @torch.no_grad()
     def clip_weights_(self) -> None:
-        self.weight.clamp_(-self.weight_clip, self.weight_clip)
+        if self.frozen_mask.any():
+            active = ~self.frozen_mask
+            self.weight[active] = self.weight[active].clamp(-self.weight_clip, self.weight_clip)
+        else:
+            self.weight.clamp_(-self.weight_clip, self.weight_clip)
 
     def _effective_weight(self) -> torch.Tensor:
-        if self.qat_enabled:
-            return fake_quant_weight(self.weight, self.weight_scale, self.weight_clip, self.qmax)
-        return self.weight
+        w = fake_quant_weight(self.weight, self.weight_scale, self.weight_clip, self.qmax) if self.qat_enabled else self.weight
+        # detach frozen slices so autograd never accumulates grads on them
+        if self.frozen_mask.any():
+            w = torch.where(self.frozen_mask.view(-1, 1, 1), w.detach(), w)
+        return w
+
+    def _effective_bias(self) -> torch.Tensor:
+        if self.frozen_mask.any():
+            return torch.where(self.frozen_mask.view(-1, 1), self.bias.detach(), self.bias)
+        return self.bias
 
     def forward_single_head(self, x: torch.Tensor, head_id: int) -> torch.Tensor:
         w = self._effective_weight()[head_id]
-        b = self.bias[head_id]
+        b = self._effective_bias()[head_id]
         return F.linear(x, w, b)
 
     def forward(self, x: torch.Tensor, grid_ids: torch.Tensor, uniform_head: Optional[int] = None) -> torch.Tensor:
         if uniform_head is not None:
             return self.forward_single_head(x, uniform_head)
+        if self.num_heads == 1:
+            return self.forward_single_head(x, 0)
         w = self._effective_weight()
+        b = self._effective_bias()
         w_sel = w.index_select(0, grid_ids)
-        b_sel = self.bias.index_select(0, grid_ids)
+        b_sel = b.index_select(0, grid_ids)
         return torch.bmm(w_sel, x.unsqueeze(-1)).squeeze(-1) + b_sel
 
 
@@ -110,26 +132,31 @@ class MultiHeadMLP(nn.Module):
         )
         self.act = QuantAwareActivation(mode=arch.activation, qa=q.qa, qat_enabled=qat_enabled)
 
+    def head_layers(self):
+        return (self.l1, self.l2, self.l3, self.out)
+
     def set_qat(self, enabled: bool) -> None:
-        self.l1.qat_enabled = enabled
-        self.l2.qat_enabled = enabled
-        self.l3.qat_enabled = enabled
-        self.out.qat_enabled = enabled
+        for layer in self.head_layers():
+            layer.qat_enabled = enabled
         self.act.qat_enabled = enabled
 
     @torch.no_grad()
+    def set_frozen_heads(self, frozen_heads: Iterable[int]) -> None:
+        frozen = list(frozen_heads)
+        for layer in self.head_layers():
+            layer.set_frozen_heads(frozen)
+
+    @torch.no_grad()
     def clip_weights_(self) -> None:
-        self.l1.clip_weights_()
-        self.l2.clip_weights_()
-        self.l3.clip_weights_()
-        self.out.clip_weights_()
+        for layer in self.head_layers():
+            layer.clip_weights_()
 
     @torch.no_grad()
     def zero_grad_heads(self, frozen_heads: Iterable[int]) -> None:
         frozen = [h for h in frozen_heads if 0 <= h < self.num_heads]
         if not frozen:
             return
-        for layer in (self.l1, self.l2, self.l3, self.out):
+        for layer in self.head_layers():
             if layer.weight.grad is not None:
                 layer.weight.grad[frozen] = 0.0
             if layer.bias.grad is not None:

@@ -36,12 +36,14 @@ struct BatchLoaderOptions {
     uint64_t seed = 20261210ULL;
     bool cyclic = true;
     bool include_virtual = true;
+    int32_t active_grid_mask = 0x7;
+    bool use_tactical_context = true;
 };
 
 class ParallelBatchLoader {
 public:
     explicit ParallelBatchLoader(const BatchLoaderOptions& opts)
-        : cfg(opts) {
+        : cfg(opts), layout(FeatureLayout::make(opts.active_grid_mask, opts.use_tactical_context)) {
         if (cfg.num_workers < 1) cfg.num_workers = 1;
         if (cfg.queue_depth < 2) cfg.queue_depth = 2;
         if (cfg.batch_size < 1) cfg.batch_size = 1;
@@ -80,6 +82,7 @@ public:
 
 private:
     BatchLoaderOptions cfg;
+    FeatureLayout layout;
     std::atomic<bool> stopping{false};
     std::mutex mtx;
     std::condition_variable cv_producer;
@@ -117,6 +120,14 @@ private:
         cv_consumer.notify_one();
     }
 
+    bool next_matching_sample(QoxdStreamReader& reader, TrainingSample& out) {
+        while (!stopping.load(std::memory_order_relaxed)) {
+            if (!reader.next_sample(out)) return false;
+            if (layout.is_grid_active(static_cast<int>(out.grid_id))) return true;
+        }
+        return false;
+    }
+
     void worker_loop(int wid, std::vector<std::string> shard) {
         QoxdStreamReader reader(std::move(shard), cfg.cyclic);
         Rng rng(cfg.seed ^ (static_cast<uint64_t>(wid + 1) * 0x9E3779B97F4A7C15ULL));
@@ -127,7 +138,7 @@ private:
 
         TrainingSample tmp{};
         while (reservoir.size() < buf_cap && !stopping.load(std::memory_order_relaxed)) {
-            if (!reader.next_sample(tmp)) break;
+            if (!next_matching_sample(reader, tmp)) break;
             reservoir.push_back(tmp);
         }
 
@@ -144,7 +155,7 @@ private:
             for (int32_t b = 0; b < cfg.batch_size && !reservoir.empty(); ++b) {
                 size_t pick = static_cast<size_t>(rng.bounded(reservoir.size()));
                 TrainingSample sample = reservoir[pick];
-                if (reader.next_sample(tmp)) {
+                if (next_matching_sample(reader, tmp)) {
                     reservoir[pick] = tmp;
                 } else {
                     reservoir[pick] = reservoir.back();
@@ -155,12 +166,12 @@ private:
                 int nstm = 1 - stm;
 
                 batch->stm_offsets.push_back(static_cast<int32_t>(batch->stm_indices.size()));
-                extract_perspective_features(sample, stm, cfg.include_virtual, batch->stm_indices);
+                extract_perspective_features(sample, stm, cfg.include_virtual, layout, batch->stm_indices);
 
                 batch->nstm_offsets.push_back(static_cast<int32_t>(batch->nstm_indices.size()));
-                extract_perspective_features(sample, nstm, cfg.include_virtual, batch->nstm_indices);
+                extract_perspective_features(sample, nstm, cfg.include_virtual, layout, batch->nstm_indices);
 
-                batch->grid_ids.push_back(static_cast<int32_t>(sample.grid_id));
+                batch->grid_ids.push_back(static_cast<int32_t>(layout.head_idx[sample.grid_id]));
                 batch->score_cb.push_back(static_cast<float>(sample.score_cb));
                 batch->wdl.push_back(sample.wdl);
                 ++batch->batch_size;

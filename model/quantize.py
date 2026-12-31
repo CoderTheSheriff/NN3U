@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Sequence, Tuple
 
 import numpy as np
 
-from model.config import NN3UConfig
+from model.config import ALL_GRIDS_MASK, NN3UConfig, NUM_GRIDS
 from model.nn3u import NN3UNet
 
 
@@ -27,6 +27,18 @@ class QuantizedNN3U:
     screlu: bool
     use_pairwise_ft: bool
     residual_l2_l3: bool
+    grid_mask: int = ALL_GRIDS_MASK
+    k_scales: Tuple[float, float, float] = (588.45, 887.95, 1450.0)
+    eval_temperature: float = 1.0
+
+    def head_index_for_grid(self, global_grid_id: int) -> int:
+        idx = 0
+        for g in range(NUM_GRIDS):
+            if (self.grid_mask >> g) & 1:
+                if g == global_grid_id:
+                    return idx
+                idx += 1
+        raise ValueError(f"grid_id {global_grid_id} not in grid_mask={self.grid_mask:#x}")
 
 
 def _quantize_i16(arr: np.ndarray, scale: int) -> np.ndarray:
@@ -81,6 +93,9 @@ def quantize_model(model: NN3UNet) -> QuantizedNN3U:
         screlu=(cfg.arch.activation == "screlu"),
         use_pairwise_ft=cfg.arch.use_pairwise_ft,
         residual_l2_l3=cfg.arch.residual_l2_l3,
+        grid_mask=cfg.grid_mask,
+        k_scales=cfg.full_k_scales(),
+        eval_temperature=float(cfg.loss.eval_temperature),
     )
 
 
@@ -95,7 +110,7 @@ def quantized_eval_cb(
     qnet: QuantizedNN3U,
     stm_indices: Sequence[int],
     nstm_indices: Sequence[int],
-    grid_id: int,
+    head_idx: int,
 ) -> float:
     qa = qnet.qa
     qb = qnet.qb
@@ -123,16 +138,16 @@ def quantized_eval_cb(
             axis=0,
         )
 
-    h1_pre = (qnet.l1_weight[grid_id].astype(np.int32) @ ft_vec + qnet.l1_bias[grid_id]) // qb
+    h1_pre = (qnet.l1_weight[head_idx].astype(np.int32) @ ft_vec + qnet.l1_bias[head_idx]) // qb
     h1 = _act_quant(h1_pre, qa, qnet.screlu)
 
-    h2_pre = (qnet.l2_weight[grid_id].astype(np.int32) @ h1 + qnet.l2_bias[grid_id]) // qb
+    h2_pre = (qnet.l2_weight[head_idx].astype(np.int32) @ h1 + qnet.l2_bias[head_idx]) // qb
     h2 = _act_quant(h2_pre, qa, qnet.screlu)
 
-    h3_pre = (qnet.l3_weight[grid_id].astype(np.int32) @ h2 + qnet.l3_bias[grid_id]) // qb
+    h3_pre = (qnet.l3_weight[head_idx].astype(np.int32) @ h2 + qnet.l3_bias[head_idx]) // qb
     h3 = _act_quant(h3_pre, qa, qnet.screlu)
     if qnet.residual_l2_l3:
         h3 = h3 + h2
 
-    raw_i32 = int((qnet.out_weight[grid_id].astype(np.int32) @ h3 + qnet.out_bias[grid_id])[0])
+    raw_i32 = int((qnet.out_weight[head_idx].astype(np.int32) @ h3 + qnet.out_bias[head_idx])[0])
     return (float(raw_i32) * float(qnet.out_scale)) / float(qa * qb)

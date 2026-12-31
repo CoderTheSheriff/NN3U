@@ -10,15 +10,12 @@ import numpy as np
 
 from dataloader.config import DataloaderConfig
 from model.config import (
-    ArchitectureConfig,
-    DEFAULT_GRID_SPECS,
-    FeatureConfig,
-    GridSpec,
     LossConfig,
     NN3UConfig,
     OptimizerConfig,
     QuantConfig,
     TrainConfig,
+    parse_grid_mask,
 )
 
 
@@ -32,6 +29,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     g_data = parser.add_argument_group("Data & Loading")
     g_data.add_argument("--data", nargs="+", required=True, help="Training dataset path(s) or globs (.bin QOXD or .utttn)")
     g_data.add_argument("--val-data", nargs="+", default=None, help="Validation dataset path(s) or globs")
+    g_data.add_argument("--grids", type=str, default="all", help="Active grids to include in model & features (e.g. 3x3, 3x3,4x4, all)")
     g_data.add_argument("--preload", action="store_true", help="Load entire dataset into RAM as a compact CSR store before training")
     g_data.add_argument("--chunk-size", type=int, default=0, help="Positions per streaming shuffle chunk when not using --preload (0 = use --shuffle-buffer)")
     g_data.add_argument("--batch-size", type=int, default=16384, help="Training batch size")
@@ -51,12 +49,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     g_arch.add_argument("--pairwise-ft", action="store_true", help="Enable pairwise feature transformer multiplication")
     g_arch.add_argument("--no-residual", action="store_true", help="Disable L2 -> L3 residual skip connection")
     g_arch.add_argument("--no-factorizer", action="store_true", help="Disable shared 32-feature cross-grid geometry factorizer")
-    g_arch.add_argument("--freeze-heads", type=str, default="", help="Comma-separated grid head IDs to freeze (0=3x3, 1=4x4, 2=5x5)")
+    g_arch.add_argument("--no-tactical-context", action="store_true", help="Disable compact target-board & game-phase tactical context features")
+    g_arch.add_argument("--freeze-heads", type=str, default="", help="Comma-separated grid heads to freeze (e.g. 0,1 or 3x3,4x4)")
     g_arch.add_argument("--no-qat", action="store_true", help="Disable quantization-aware fake-quantization during training")
 
     g_loss = parser.add_argument_group("Loss & Centiboard Scaling")
     g_loss.add_argument("--wdl-lambda", type=float, default=0.5, help="Blend weight on game outcome WDL (1 - lambda on eval score)")
-    g_loss.add_argument("--eval-power", type=float, default=2.0, help="Exponent for probability error loss (e.g. 2.0 MSE, 2.6 power)")
+    g_loss.add_argument("--eval-power", type=float, default=2.5, help="Exponent for probability error loss (e.g. 2.0 MSE, 2.5-2.6 sharp)")
+    g_loss.add_argument("--bce-weight", type=float, default=0.25, help="KL/BCE logit term weight for non-vanishing tail gradients")
+    g_loss.add_argument("--cb-anchor-weight", type=float, default=0.10, help="asinh SmoothL1 centiboard anchor weight for consistent CB scale")
+    g_loss.add_argument("--cb-max-scale", type=float, default=2.5, help="Soft CB cap in multiples of K scale (0 = disabled)")
+    g_loss.add_argument("--eval-temperature", type=float, default=1.0, help="Sigmoid temperature (<1.0 sharper, >1.0 softer)")
     g_loss.add_argument("--use-huber", action="store_true", help="Use Huber loss instead of power loss")
     g_loss.add_argument("--huber-delta", type=float, default=0.25, help="Delta threshold for Huber loss")
     g_loss.add_argument("--label-smoothing", type=float, default=0.0, help="Label smoothing factor for WDL targets")
@@ -102,41 +105,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _parse_frozen_heads(spec: str) -> List[int]:
-    if not spec.strip():
-        return []
-    out: List[int] = []
-    for tok in spec.split(","):
-        tok = tok.strip()
-        if tok:
-            out.append(int(tok))
-    return out
+def _parse_frozen_heads(spec: str) -> List[str]:
+    return [tok.strip() for tok in spec.split(",") if tok.strip()]
 
 
 def build_configs(args: argparse.Namespace) -> Tuple[NN3UConfig, DataloaderConfig, Optional[DataloaderConfig]]:
-    grids = tuple(
-        GridSpec(
-            grid_id=g.grid_id,
-            name=g.name,
-            n=g.n,
-            k_scale=float(args.k_scales[i]),
-            cell_offset=g.cell_offset,
-            miniboard_offset=g.miniboard_offset,
-        )
-        for i, g in enumerate(DEFAULT_GRID_SPECS)
-    )
-    model_cfg = NN3UConfig(
-        grids=grids,
-        features=FeatureConfig(use_factorizer=not args.no_factorizer),
-        arch=ArchitectureConfig(
-            ft_dim=args.ft_dim,
-            l1_dim=args.l1_dim,
-            l2_dim=args.l2_dim,
-            l3_dim=args.l3_dim,
-            activation=args.activation,
-            use_pairwise_ft=args.pairwise_ft,
-            residual_l2_l3=not args.no_residual,
-        ),
+    grid_mask = parse_grid_mask(args.grids)
+    use_tactical = not args.no_tactical_context
+
+    model_cfg = NN3UConfig.for_grids(
+        grid_mask=grid_mask,
+        k_scales=args.k_scales,
+        ft_dim=args.ft_dim,
+        l1_dim=args.l1_dim,
+        l2_dim=args.l2_dim,
+        l3_dim=args.l3_dim,
+        activation=args.activation,
+        use_pairwise_ft=args.pairwise_ft,
+        residual_l2_l3=not args.no_residual,
+        use_factorizer=not args.no_factorizer,
+        use_tactical_context=use_tactical,
         quant=QuantConfig(),
         loss=LossConfig(
             wdl_lambda=args.wdl_lambda,
@@ -144,6 +132,10 @@ def build_configs(args: argparse.Namespace) -> Tuple[NN3UConfig, DataloaderConfi
             use_huber=args.use_huber,
             huber_delta=args.huber_delta,
             label_smoothing=args.label_smoothing,
+            bce_weight=args.bce_weight,
+            cb_anchor_weight=args.cb_anchor_weight,
+            cb_max_scale=args.cb_max_scale,
+            eval_temperature=args.eval_temperature,
             grid_loss_weights=(
                 float(args.grid_loss_weights[0]),
                 float(args.grid_loss_weights[1]),
@@ -181,7 +173,6 @@ def build_configs(args: argparse.Namespace) -> Tuple[NN3UConfig, DataloaderConfi
             num_workers=args.num_workers,
         ),
     )
-    model_cfg.validate()
 
     train_dl_cfg = DataloaderConfig(
         data_paths=tuple(args.data),
@@ -192,6 +183,8 @@ def build_configs(args: argparse.Namespace) -> Tuple[NN3UConfig, DataloaderConfi
         seed=args.seed,
         cyclic=True,
         include_virtual=not args.no_factorizer,
+        active_grid_mask=grid_mask,
+        use_tactical_context=use_tactical,
         pin_memory=not args.no_pin_memory,
         device=args.device,
         preload=args.preload,
@@ -210,6 +203,8 @@ def build_configs(args: argparse.Namespace) -> Tuple[NN3UConfig, DataloaderConfi
             seed=args.seed + 1,
             cyclic=False,
             include_virtual=not args.no_factorizer,
+            active_grid_mask=grid_mask,
+            use_tactical_context=use_tactical,
             pin_memory=not args.no_pin_memory,
             device=args.device,
             preload=args.preload,
@@ -243,14 +238,17 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     model_cfg, train_dl_cfg, val_dl_cfg = build_configs(args)
     prefer_native = not args.no_native
+    nh = model_cfg.arch.num_heads
+    grids_str = ",".join(g.name for g in model_cfg.grids)
 
     mode_str = "preload-RAM" if args.preload else (
         f"chunked(chunk={args.chunk_size})" if args.chunk_size > 0 else f"streaming(buf={args.shuffle_buffer})"
     )
     print(
-        f"NN3U Trainer | arch={model_cfg.architecture_hash()} | "
-        f"FT({model_cfg.arch.ft_dim}) -> L1(3x{model_cfg.arch.l1_dim}) -> "
-        f"L2(3x{model_cfg.arch.l2_dim}) -> L3(3x{model_cfg.arch.l3_dim}) -> Out(3x1) | "
+        f"NN3U Trainer | grids={grids_str} | arch={model_cfg.architecture_hash()} | "
+        f"In({model_cfg.features.primary_dim}) -> FT({model_cfg.arch.ft_dim}) -> "
+        f"L1({nh}x{model_cfg.arch.l1_dim}) -> L2({nh}x{model_cfg.arch.l2_dim}) -> "
+        f"L3({nh}x{model_cfg.arch.l3_dim}) -> Out({nh}x1) | "
         f"params={model_cfg.arch.total_param_count(model_cfg.features.total_dim):,} | mode={mode_str}",
         flush=True,
     )

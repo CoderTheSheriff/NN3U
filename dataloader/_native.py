@@ -20,6 +20,8 @@ class _CConfig(ctypes.Structure):
         ("seed", ctypes.c_uint64),
         ("cyclic", ctypes.c_int32),
         ("include_virtual", ctypes.c_int32),
+        ("active_grid_mask", ctypes.c_int32),
+        ("use_tactical_context", ctypes.c_int32),
     ]
 
 
@@ -115,6 +117,8 @@ class NativeBatchStream:
             seed=int(cfg.seed),
             cyclic=1 if cfg.cyclic else 0,
             include_virtual=1 if cfg.include_virtual else 0,
+            active_grid_mask=int(cfg.active_grid_mask),
+            use_tactical_context=1 if cfg.use_tactical_context else 0,
         )
 
         handle = self._lib.nn3u_loader_create(c_paths, len(encoded), ctypes.byref(c_cfg))

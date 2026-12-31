@@ -7,7 +7,8 @@ from typing import List, Optional
 
 import numpy as np
 
-from model.format import FLAG_PAIRWISE_FT, FLAG_RESIDUAL_L2_L3, FLAG_SCRELU
+from model.config import GRID_ID_TO_NAME
+from model.format import FLAG_PAIRWISE_FT, FLAG_RESIDUAL_L2_L3, FLAG_SCRELU, FLAG_TACTICAL_CONTEXT
 from model.serialize import load_nn3u
 
 
@@ -33,9 +34,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     act_name = "SCReLU" if (hdr.flags & FLAG_SCRELU) else "CReLU"
     pairwise = bool(hdr.flags & FLAG_PAIRWISE_FT)
     residual = bool(hdr.flags & FLAG_RESIDUAL_L2_L3)
+    tactical = bool(hdr.flags & FLAG_TACTICAL_CONTEXT)
+    active_gids = hdr.active_grid_ids()
+    grids_str = ",".join(GRID_ID_TO_NAME.get(g, str(g)) for g in active_gids)
 
     print(f"File:         {path} ({path.stat().st_size:,} bytes)")
     print(f"Magic/Ver:    {hdr.magic.decode('ascii')} v{hdr.version}")
+    print(f"Grids:        {grids_str} (mask=0x{hdr.grid_mask:x})")
     print(f"Arch Hash:    {hdr.arch_hash.decode('ascii', errors='ignore').rstrip(chr(0))}")
     print(f"Payload SHA:  {hdr.payload_sha256_prefix.decode('ascii', errors='ignore').rstrip(chr(0))}")
     print(f"Feature Hash: 0x{hdr.feature_hash:08x}")
@@ -44,16 +49,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         f"L1({hdr.num_heads}x{hdr.l1_dim}) -> L2({hdr.num_heads}x{hdr.l2_dim}) -> "
         f"L3({hdr.num_heads}x{hdr.l3_dim}) -> Out({hdr.num_heads}x1)"
     )
-    print(f"Flags:        act={act_name} pairwise_ft={pairwise} residual_l2_l3={residual}")
-    print(f"Quantization: qa={hdr.qa} qb={hdr.qb} out_scale={hdr.out_scale}")
+    print(f"Flags:        act={act_name} pairwise_ft={pairwise} residual_l2_l3={residual} tactical_ctx={tactical}")
+    print(
+        f"Quantization: qa={hdr.qa} qb={hdr.qb} out_scale={hdr.out_scale} "
+        f"temp={hdr.eval_temperature:.3f} k={[round(hdr.k_scales[g], 2) for g in active_gids]}"
+    )
     print("Shared Feature Transformer:")
     print(_fmt_stats("ft.weight", qnet.ft_weight))
     print(_fmt_stats("ft.bias", qnet.ft_bias))
 
-    grid_names = ("3x3", "4x4", "5x5")
-    for h in range(hdr.num_heads):
-        gname = grid_names[h] if h < len(grid_names) else f"head{h}"
-        print(f"Head {h} ({gname}):")
+    for h, gid in enumerate(active_gids):
+        gname = GRID_ID_TO_NAME.get(gid, f"head{h}")
+        print(f"Head {h} ({gname}, K={hdr.k_scales[gid]:.2f}):")
         print(_fmt_stats("l1.weight", qnet.l1_weight[h]))
         print(_fmt_stats("l1.bias", qnet.l1_bias[h]))
         print(_fmt_stats("l2.weight", qnet.l2_weight[h]))

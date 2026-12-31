@@ -2,12 +2,7 @@ from __future__ import annotations
 
 from typing import List
 
-from model.config import (
-    FeatureConfig,
-    GridSpec,
-    TOTAL_GRID_CELLS,
-    TOTAL_GRID_MINIBOARDS,
-)
+from model.config import FeatureConfig, GridSpec
 from model.modules.features.base import FeatureSlice, PositionState, cell_role
 
 
@@ -18,15 +13,17 @@ class CellPerspectiveSlice(FeatureSlice):
             offset=cfg.cell_offset,
             dim=cfg.cell_perspective_dim,
         )
+        self.total_cells = cfg.total_cells
+        self.total_miniboards = cfg.total_miniboards
         self.virtual_offset = cfg.virtual_offset
         self.use_factorizer = cfg.use_factorizer
-        self.target_local_offset = self.offset + 2 * TOTAL_GRID_CELLS
+        self.target_local_offset = self.offset + 2 * self.total_cells
 
     def extract(self, state: PositionState, spec: GridSpec, perspective: int) -> List[int]:
         own_boards, opp_boards, _, _ = state.perspective_boards(perspective)
         n2 = spec.num_miniboards
         base_cell = self.offset + spec.cell_offset
-        opp_base_cell = base_cell + TOTAL_GRID_CELLS
+        opp_base_cell = base_cell + self.total_cells
         indices: List[int] = []
 
         for mb in range(n2):
@@ -48,7 +45,7 @@ class CellPerspectiveSlice(FeatureSlice):
         t = state.target_miniboard
         if 0 <= t < n2:
             t_own_base = self.target_local_offset + spec.miniboard_offset
-            t_opp_base = t_own_base + TOTAL_GRID_MINIBOARDS
+            t_opp_base = t_own_base + self.total_miniboards
             mask_own = own_boards[t]
             while mask_own:
                 lsb = mask_own & -mask_own
